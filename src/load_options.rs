@@ -72,6 +72,10 @@ pub struct LoadOptions {
     ///
     /// [`Document::xref_recovery`]: crate::Document::xref_recovery
     pub force_reconstruct: bool,
+    /// When `true` on an unencrypted document, skip copying payload bytes of
+    /// non-`ObjStm`, non-`XRef` streams into [`Stream::content`] and record
+    /// their exact byte span in [`Stream::elided_content_range`] instead.
+    pub elide_stream_contents: bool,
 }
 
 impl Default for LoadOptions {
@@ -83,6 +87,7 @@ impl Default for LoadOptions {
             max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
             decompression_budget: None,
             force_reconstruct: false,
+            elide_stream_contents: false,
         }
     }
 }
@@ -96,6 +101,7 @@ impl std::fmt::Debug for LoadOptions {
             .field("max_decompressed_size", &self.max_decompressed_size)
             .field("decompression_budget", &self.decompression_budget)
             .field("force_reconstruct", &self.force_reconstruct)
+            .field("elide_stream_contents", &self.elide_stream_contents)
             .finish()
     }
 }

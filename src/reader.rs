@@ -359,6 +359,8 @@ pub struct Reader<'a> {
     /// Rebuild the cross-reference table by scanning before reading it as written. See
     /// [`LoadOptions::force_reconstruct`].
     pub force_reconstruct: bool,
+    /// Skip copying non-`ObjStm`, non-`XRef` stream payloads into memory on unencrypted documents.
+    pub elide_stream_contents: bool,
     /// Sorted unique byte offsets of every `XrefEntry::Normal` entry in the
     /// final cross-reference table. Built once when the table is complete so
     /// object-boundary lookups can binary-search the successor offset instead
@@ -604,6 +606,7 @@ impl<'a> Reader<'a> {
             max_decompressed_size: options.max_decompressed_size,
             decompression_budget: options.decompression_budget,
             force_reconstruct: options.force_reconstruct,
+            elide_stream_contents: options.elide_stream_contents,
             normal_offsets: Vec::new(),
             raw_ranges: BTreeMap::new(),
             free_without_xref_stream: BTreeSet::new(),
@@ -611,6 +614,14 @@ impl<'a> Reader<'a> {
             #[cfg(all(test, feature = "rayon"))]
             parallel: None,
         }
+    }
+
+    pub(crate) fn should_elide_stream(&self, dict: &Dictionary) -> bool {
+        self.elide_stream_contents
+            && self.encryption_state.is_none()
+            && self.document.trailer.get(b"Encrypt").is_err()
+            && !dict.has_type(b"ObjStm")
+            && !dict.has_type(b"XRef")
     }
 
     fn decode_with_budget<T>(&self, decode: impl FnOnce(Option<usize>) -> Result<(T, usize)>) -> Result<T> {
@@ -1328,6 +1339,10 @@ impl<'a> Reader<'a> {
 
     fn read_stream_content(&mut self, object_id: ObjectId) -> Result<()> {
         let length = self.get_stream_length(object_id)?;
+        let should_elide = {
+            let stream = self.document.get_object(object_id)?.as_stream()?;
+            self.should_elide_stream(&stream.dict)
+        };
         let stream = self
             .document
             .get_object_mut(object_id)
@@ -1347,7 +1362,14 @@ impl<'a> Reader<'a> {
             return Err(Error::InvalidStream("stream extends after document end.".to_string()));
         }
 
-        stream.set_content(self.buffer[start..end].to_vec());
+        if should_elide {
+            stream.content.clear();
+            stream.start_position = None;
+            stream.elided_content_range = Some(start..end);
+            stream.dict.set("Length", (end - start) as i64);
+        } else {
+            stream.set_content(self.buffer[start..end].to_vec());
+        }
         Ok(())
     }
 
@@ -3207,4 +3229,145 @@ fn raw_object_range_ends_at_the_first_endobj_after_the_header() {
     assert_eq!(id, (2, 0));
     assert_eq!(&buffer[second], b"2 0 obj\n(text)\nendobj");
     assert!(range(b"3 0 obj").is_err());
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn elide_stream_contents_keeps_objstm_and_records_exact_ranges() {
+    let mut doc = Document::with_version("1.5");
+    let catalog_id = doc.new_object_id();
+    let pages_id = doc.new_object_id();
+    let page_id = doc.new_object_id();
+    let direct_stream_id = doc.new_object_id();
+    let indirect_len_id = doc.new_object_id();
+    let indirect_stream_id = doc.new_object_id();
+
+    let direct_payload = b"DIRECT-STREAM-PAYLOAD-0123456789".to_vec();
+    let indirect_payload = b"INDIRECT-LENGTH-PAYLOAD-ABCDEF".to_vec();
+    doc.objects.insert(
+        direct_stream_id,
+        Object::Stream(Stream::new(dictionary! {}, direct_payload.clone())),
+    );
+    doc.objects.insert(
+        indirect_len_id,
+        Object::Integer(indirect_payload.len() as i64),
+    );
+    let mut indirect_dict = Dictionary::new();
+    indirect_dict.set("Length", indirect_len_id);
+    doc.objects.insert(
+        indirect_stream_id,
+        Object::Stream(Stream {
+            dict: indirect_dict,
+            content: indirect_payload.clone(),
+            allows_compression: false,
+            start_position: None,
+            elided_content_range: None,
+        }),
+    );
+    doc.objects.insert(
+        page_id,
+        dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => direct_stream_id,
+        }
+        .into(),
+    );
+    doc.objects.insert(
+        pages_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }
+        .into(),
+    );
+    doc.objects.insert(
+        catalog_id,
+        dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        }
+        .into(),
+    );
+    doc.trailer.set("Root", catalog_id);
+
+    let mut buffer = Vec::new();
+    doc.save_modern(&mut buffer).unwrap();
+
+    // Rewrite the indirect-length stream so `/Length` stays an indirect reference.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"%PDF-1.5\n");
+    let mut offsets = Vec::new();
+    let write_obj = |raw: &mut Vec<u8>, offsets: &mut Vec<usize>, id: u32, body: &[u8]| {
+        offsets.push(raw.len());
+        raw.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(b"\nendobj\n");
+    };
+    write_obj(&mut raw, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    write_obj(&mut raw, &mut offsets, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    write_obj(
+        &mut raw,
+        &mut offsets,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R] >>",
+    );
+    let mut s4 = format!("<< /Length {} >>\nstream\n", direct_payload.len()).into_bytes();
+    s4.extend_from_slice(&direct_payload);
+    s4.extend_from_slice(b"\nendstream");
+    write_obj(&mut raw, &mut offsets, 4, &s4);
+    let mut s5 = b"<< /Length 6 0 R >>\nstream\n".to_vec();
+    s5.extend_from_slice(&indirect_payload);
+    s5.extend_from_slice(b"\nendstream");
+    write_obj(&mut raw, &mut offsets, 5, &s5);
+    write_obj(
+        &mut raw,
+        &mut offsets,
+        6,
+        format!("{}", indirect_payload.len()).as_bytes(),
+    );
+    let xref_pos = raw.len();
+    raw.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+    for off in offsets {
+        raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    raw.extend_from_slice(format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes());
+
+    let elided = Document::load_mem_with_options(
+        &raw,
+        LoadOptions {
+            strict: true,
+            elide_stream_contents: true,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    for (id, expected) in [((4, 0), direct_payload.as_slice()), ((5, 0), indirect_payload.as_slice())] {
+        let stream = elided.get_object(id).unwrap().as_stream().unwrap();
+        assert!(stream.content.is_empty());
+        assert!(stream.is_elided());
+        assert_eq!(stream.content_len(), expected.len());
+        let range = stream.elided_content_range.clone().unwrap();
+        assert_eq!(&raw[range], expected);
+        assert!(stream.get_plain_content().is_err());
+    }
+
+    // Modern PDF with ObjStm/XRef still decodes catalog/page objects while eliding content streams.
+    let modern = Document::load_mem_with_options(
+        &buffer,
+        LoadOptions {
+            strict: true,
+            elide_stream_contents: true,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(modern.get_pages().len(), 1);
+    let modern_stream = modern.get_object(direct_stream_id).unwrap().as_stream().unwrap();
+    assert!(modern_stream.is_elided());
+    assert_eq!(
+        &buffer[modern_stream.elided_content_range.clone().unwrap()],
+        direct_payload.as_slice()
+    );
 }

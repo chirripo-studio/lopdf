@@ -72,6 +72,9 @@ pub struct Stream {
     pub allows_compression: bool,
     /// Stream data's position in PDF file.
     pub start_position: Option<usize>,
+    /// Exact raw byte span in the source buffer when payload copying was elided
+    /// via [`LoadOptions::elide_stream_contents`].
+    pub elided_content_range: Option<std::ops::Range<usize>>,
 }
 
 /// Basic PDF object types defined in an enum.
@@ -823,6 +826,7 @@ impl Stream {
             content,
             allows_compression: true,
             start_position: None,
+            elided_content_range: None,
         }
     }
 
@@ -832,7 +836,32 @@ impl Stream {
             content: vec![],
             allows_compression: true,
             start_position: Some(position),
+            elided_content_range: None,
         }
+    }
+
+    /// Construct a stream whose raw payload stays in the source buffer at `range`.
+    pub fn with_elided_range(mut dict: Dictionary, range: std::ops::Range<usize>) -> Stream {
+        dict.set("Length", range.len() as i64);
+        Stream {
+            dict,
+            content: Vec::new(),
+            allows_compression: true,
+            start_position: None,
+            elided_content_range: Some(range),
+        }
+    }
+
+    #[inline]
+    pub fn is_elided(&self) -> bool {
+        self.elided_content_range.is_some()
+    }
+
+    #[inline]
+    pub fn content_len(&self) -> usize {
+        self.elided_content_range
+            .as_ref()
+            .map_or(self.content.len(), |range| range.len())
     }
 
     /// Default is that the stream may be compressed. On font streams,
@@ -861,6 +890,7 @@ impl Stream {
     }
 
     pub fn set_content(&mut self, content: Vec<u8>) {
+        self.elided_content_range = None;
         self.content = content;
         self.dict.set("Length", self.content.len() as i64);
     }
@@ -888,6 +918,9 @@ impl Stream {
     /// goes through the decoder chain. Either way the limit is honored, which
     /// for an unfiltered stream means bounding the raw content.
     fn plain_content(&self, limit: Option<usize>) -> Result<Vec<u8>> {
+        if self.is_elided() {
+            return Err(Error::InvalidStream("stream content was elided".to_string()));
+        }
         match self.filters() {
             Ok(filters) if !filters.is_empty() => self.decode_filters(limit),
             _ => {
@@ -898,6 +931,9 @@ impl Stream {
     }
 
     pub fn compress(&mut self) -> Result<()> {
+        if self.is_elided() {
+            return Err(Error::InvalidStream("stream content was elided".to_string()));
+        }
         if self.dict.get(b"Filter").is_err() {
             let compressed = zlib_compress(&self.content, 9)?;
 
@@ -956,6 +992,9 @@ impl Stream {
     /// variants. `limit` is `None` to decode without a size limit, or
     /// `Some(max)` to cap the decoded output at `max` bytes per filter layer.
     fn decode_filters(&self, limit: Option<usize>) -> Result<Vec<u8>> {
+        if self.is_elided() {
+            return Err(Error::InvalidStream("stream content was elided".to_string()));
+        }
         let decode_params = self.dict.get(b"DecodeParms").ok();
         let filters = match self.filters() {
             Ok(filters) if !filters.is_empty() => filters,

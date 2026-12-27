@@ -300,6 +300,7 @@ impl Document {
             allows_compression: true,
             content: stream,
             start_position: None,
+            elided_content_range: None,
         });
         // Insert Cross Reference Stream as an `Object` to the end of the PDF.
         // The `Object` is not added to `Document` because it is generated every time you save.
@@ -842,6 +843,7 @@ impl Writer {
             content,
             allows_compression: stream.allows_compression,
             start_position: stream.start_position,
+            elided_content_range: None,
         })
     }
 

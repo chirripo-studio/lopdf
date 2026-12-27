@@ -45,6 +45,11 @@ fn convert_result<O, E>(result: Result<O, E>, input: ParserInput, error_kind: Er
 fn offset_stream(object: &mut Object, offset: usize) {
     if let Object::Stream(stream) = object {
         stream.start_position = stream.start_position.and_then(|sp| sp.checked_add(offset));
+        stream.elided_content_range = stream.elided_content_range.take().and_then(|range| {
+            let start = range.start.checked_add(offset)?;
+            let end = range.end.checked_add(offset)?;
+            Some(start..end)
+        });
     }
 }
 
@@ -448,6 +453,11 @@ fn stream<'a>(
             return Err(nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue)));
         };
         match terminated(take(length), pair(opt(eol), tag(&b"endstream"[..]))).parse(i) {
+            Ok((remaining, data)) if reader.should_elide_stream(&dict) => {
+                let start = input.len() - i.len();
+                let end = start + data.len();
+                Ok((remaining, Object::Stream(Stream::with_elided_range(dict, start..end))))
+            }
             Ok((remaining, data)) => Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec())))),
             Err(_) if recover_length && !reader.strict => {
                 // The scan must not cross into a neighbouring object, so it stops at the
@@ -460,7 +470,13 @@ fn stream<'a>(
                     "Stream Length is {length}, but the unambiguous object boundary gives {} bytes; using the recovered length.",
                     data.len()
                 );
-                Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec()))))
+                if reader.should_elide_stream(&dict) {
+                    let start = input.len() - i.len();
+                    let end = start + data.len();
+                    Ok((remaining, Object::Stream(Stream::with_elided_range(dict, start..end))))
+                } else {
+                    Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec()))))
+                }
             }
             Err(_) => Err(nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue))),
         }
